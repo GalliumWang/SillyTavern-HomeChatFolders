@@ -1,4 +1,4 @@
-# 首页会话文件夹 · v0.3.0
+# 首页会话文件夹 · v0.3.1
 
 一个独立的 SillyTavern 前端扩展：把进入酒馆时首页中间的默认会话列表替换成可使用文件夹分类的会话界面。面向官方 **SillyTavern 1.19.0**，支持反向代理子路径部署（如 `/sillytavern/`），不需要服务器插件、Extras、新 API 服务或构建步骤。
 
@@ -20,7 +20,7 @@
 
 ### 本地文件安装
 
-1. 解压 `SillyTavern-HomeChatFolders-v0.3.0.zip`。
+1. 解压 `SillyTavern-HomeChatFolders-v0.3.1.zip`。
 2. 把其中的整个 `SillyTavern-HomeChatFolders` 文件夹放到你实际运行的酒馆目录：
 
    ```text
@@ -106,7 +106,7 @@ node tests/preview-server.mjs
 
 浏览器打开 `http://127.0.0.1:18791/` 即可在独立模拟酒馆环境中验证全部交互（含子文件夹计数、平铺按钮、星标置顶、行内改名、合并导入、快照撤销与失联批量治理）。测试与脚本文件不会打入发布包。
 
-打包发布 ZIP（PowerShell，默认输出 `dist/SillyTavern-HomeChatFolders-v0.3.0.zip`，内置防覆盖校验）：
+打包发布 ZIP（PowerShell，默认输出 `dist/SillyTavern-HomeChatFolders-v0.3.1.zip`，内置防覆盖校验）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/package.ps1

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
     ChatRepository, normalizeCatalog, openChat, deleteChat, renameChat,
     resolveCoreModuleUrls, CORE_MODULES, RECENT_CHATS_ENDPOINT,
+    buildCharacterStemLookup, formatTauriFileSize,
 } from '../src/repository.js';
 import { chatKey } from '../src/model.js';
 import { setPinnedChat } from '../src/storage.js';
@@ -232,4 +233,108 @@ test('group opening validates membership and selects the actual group ID', async
     current = undefined;
     await assert.rejects(openChat({ kind: 'group', owner: 'g1', name: '不存在' }, () => ctx, async () => ({})), /群聊已改变/);
     assert.equal(chatKey('group', 'g1', current ?? 'x'), '["group","g1","x"]');
+});
+
+test('TauriTavern native safeInvoke resolves unsuffixed and numbered multi-cards by exact filename stem without displayName hijacking', async () => {
+    const ctx = {
+        characters: [
+            { avatar: '乃琳.png', name: '乃琳' },
+            { avatar: '乃琳1.png', name: '乃琳' },
+            { avatar: '乃琳9.png', name: '乃琳' },
+            { avatar: '已删角色1.png', name: '已删角色' },
+            { avatar: '已删角色9.png', name: '已删角色' },
+        ],
+        groups: [{ id: 'g1', name: '枝江夜话', chats: ['团播回放'] }],
+        getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        getThumbnailUrl: (_, name) => `/thumbnail?file=${encodeURIComponent(name)}`,
+    };
+    setPinnedChat(ctx, { kind: 'character', owner: '乃琳.png', name: '乃琳 - 金丝雀 - 基座' }, true);
+
+    const calls = [];
+    const previousTauri = globalThis.__TAURITAVERN__;
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = async () => { throw new Error('HTTP /api/chats/recent must be bypassed in TauriTavern'); };
+    globalThis.__TAURITAVERN__ = {
+        ready: Promise.resolve(),
+        invoke: {
+            safeInvoke: async (cmd, args) => {
+                calls.push([cmd, args]);
+                if (cmd === 'get_all_groups') return ctx.groups;
+                if (cmd === 'list_recent_chat_summaries') {
+                    return [
+                        { character_name: '乃琳', file_name: '乃琳 - 金丝雀 - 基座', file_size: 1572888, message_count: 180, preview: '旧档长对话', date: 1000 },
+                        { character_name: '乃琳9', file_name: '舞台后记', file_size: 20480, message_count: 12, preview: '新卡对话', date: 5000 },
+                        // Deleted unsuffixed `已删角色.png` must be treated as orphan, never hijacked to `已删角色9.png`
+                        { character_name: '已删角色', file_name: '遗留孤档', file_size: 512, message_count: 2, preview: 'orphan', date: 9000 },
+                    ];
+                }
+                if (cmd === 'list_recent_group_chat_summaries') {
+                    return [
+                        { file_name: '团播回放', file_size: 4096, message_count: 30, preview: '群聊摘要', date: 3000 },
+                    ];
+                }
+                throw new Error(`unexpected command ${cmd}`);
+            },
+        },
+    };
+    try {
+        const repo = new ChatRepository(() => ctx, { initialMax: 60 });
+        const loaded = await repo.load();
+        assert.equal(loaded.length, 3);
+        assert.equal(repo.skipped, 1, 'orphan unsuffixed directory is skipped rather than misattributed to *9.png');
+
+        // Pinned chat from unsuffixed `乃琳.png` floats first and keeps exact owner `乃琳.png`
+        assert.equal(loaded[0].owner, '乃琳.png');
+        assert.equal(loaded[0].name, '乃琳 - 金丝雀 - 基座');
+        assert.equal(loaded[0].fileSize, '1.5 MB');
+
+        // Numbered card and group chat remain intact
+        assert.equal(loaded[1].owner, '乃琳9.png');
+        assert.equal(loaded[1].name, '舞台后记');
+        assert.equal(loaded[2].kind, 'group');
+        assert.equal(loaded[2].owner, 'g1');
+
+        const charCall = calls.find(([c]) => c === 'list_recent_chat_summaries');
+        assert.deepEqual(charCall[1].pinned, [{ character_name: '乃琳', file_name: '乃琳 - 金丝雀 - 基座' }]);
+        assert.equal(charCall[1].max_entries, 61);
+    } finally {
+        globalThis.__TAURITAVERN__ = previousTauri;
+        globalThis.fetch = previousFetch;
+    }
+});
+
+test('TauriTavern adapter supports abort on dispose, formats sizes accurately, and falls back to HTTP on unknown command', async () => {
+    assert.equal(formatTauriFileSize(0), '0 B');
+    assert.equal(formatTauriFileSize(1536), '1.5 KB');
+    assert.equal(formatTauriFileSize(15 * 1024), '15 KB');
+    const lookup = buildCharacterStemLookup([
+        { avatar: 'default_Seraphina.png', name: 'Seraphina' },
+        { avatar: 'Alice.PNG', name: 'Alice' },
+    ]);
+    assert.equal(lookup.resolve('Seraphina'), 'default_Seraphina.png');
+    assert.equal(lookup.resolve('Alice'), 'Alice.PNG');
+
+    // Fallback to HTTP if a future host removes list_recent_chat_summaries
+    let httpUsed = false;
+    const fallbackRepo = new ChatRepository(context, {
+        tauriInvoker: async cmd => {
+            if (cmd === 'get_all_groups') return [];
+            throw new Error('Command list_recent_chat_summaries not found');
+        },
+        fetcher: async () => { httpUsed = true; return { ok: true, json: async () => rows }; },
+    });
+    await fallbackRepo.load({ full: true });
+    assert.equal(httpUsed, true);
+    assert.equal(fallbackRepo.complete, true);
+
+    // Abort mid-flight during Tauri invoke
+    let release;
+    const abortRepo = new ChatRepository(context, {
+        tauriInvoker: () => new Promise(r => { release = r; }),
+    });
+    const pending = abortRepo.load({ full: true });
+    abortRepo.dispose();
+    release?.([]);
+    await assert.rejects(pending, /取消/);
+    assert.equal(abortRepo.chats.length, 0);
 });

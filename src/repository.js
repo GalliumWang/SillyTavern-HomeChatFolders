@@ -30,6 +30,104 @@ export function buildSearchText(character, name) {
 
 const UTF8_ENCODER = new TextEncoder();
 
+function ensureJsonlName(fileName) {
+    const value = String(fileName ?? '');
+    if (!value) return '';
+    return /\.jsonl$/i.test(value) ? value : `${value}.jsonl`;
+}
+
+export function formatTauriFileSize(value) {
+    if (typeof value === 'string' && /[a-z]/i.test(value)) return value;
+    const size = Number(value || 0);
+    if (!Number.isFinite(size) || size <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let unitIndex = 0;
+    let result = size;
+    while (result >= 1024 && unitIndex < units.length - 1) {
+        result /= 1024;
+        unitIndex += 1;
+    }
+    return `${result.toFixed(result >= 10 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function normalizePinnedChats(value) {
+    if (!Array.isArray(value)) return [];
+    return value
+        .filter(entry => entry && typeof entry === 'object')
+        .map(entry => ({
+            file_name: String(entry.file_name || ''),
+            avatar: String(entry.avatar || ''),
+            group: String(entry.group || ''),
+        }))
+        .filter(entry => entry.file_name);
+}
+
+function isPinnedRecentChat(chat, pinnedChats) {
+    const fileName = String(chat?.file_name || '');
+    const avatar = String(chat?.avatar || '');
+    const group = String(chat?.group || '');
+    return pinnedChats.some(pinned =>
+        pinned.file_name === fileName
+        && pinned.avatar === avatar
+        && pinned.group === group,
+    );
+}
+
+// Resolves TauriTavern storage directory stems (`chats/<stem>/`) strictly by exact avatar filename / stem first,
+// preventing multi-card shared display names (`name`) from hijacking unsuffixed `<name>.png` chats to `<name>9.png`.
+export function buildCharacterStemLookup(characters) {
+    const byAvatar = new Map();
+    const byStem = new Map();
+    const byUniqueDisplayName = new Map();
+    const duplicateDisplayNames = new Set();
+    for (const c of characters ?? []) {
+        const avatar = typeof c?.avatar === 'string' ? c.avatar : '';
+        if (!avatar) continue;
+        byAvatar.set(avatar, avatar);
+        const stem = avatar.replace(/\.png$/i, '');
+        if (stem && !byStem.has(stem)) byStem.set(stem, avatar);
+        const displayName = typeof c?.name === 'string' ? c.name.trim() : '';
+        if (displayName) {
+            if (byUniqueDisplayName.has(displayName) && byUniqueDisplayName.get(displayName) !== avatar) {
+                duplicateDisplayNames.add(displayName);
+            } else {
+                byUniqueDisplayName.set(displayName, avatar);
+            }
+        }
+    }
+    for (const dup of duplicateDisplayNames) byUniqueDisplayName.delete(dup);
+    return {
+        resolve(characterId) {
+            const key = String(characterId ?? '');
+            if (!key) return '';
+            const exactPng = /\.png$/i.test(key) ? key : `${key}.png`;
+            if (byAvatar.has(exactPng)) return byAvatar.get(exactPng);
+            if (byAvatar.has(key)) return byAvatar.get(key);
+            const stem = key.replace(/\.png$/i, '');
+            if (byStem.has(stem)) return byStem.get(stem);
+            if (byUniqueDisplayName.has(key)) return byUniqueDisplayName.get(key);
+            return exactPng;
+        },
+    };
+}
+
+function raceWithAbort(promise, signal) {
+    if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve(promise).then(
+            value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+            error => { signal.removeEventListener('abort', onAbort); reject(error); },
+        );
+    });
+}
+
+function isUnsupportedTauriCommandError(error) {
+    const msg = String(error?.message ?? error ?? '');
+    return /unknown command|command .* not found|not allowed by acl|permission .* not allowed/i.test(msg);
+}
+
 export function resolveActualRenamedName(context, kind, owner, oldName, rawNewFileName) {
     const rawCandidate = normalizeName(rawNewFileName).trim();
     const sanitizedCandidate = sanitizeChatName(rawNewFileName, { isFileName: true });
@@ -93,9 +191,11 @@ export function normalizeCatalog(rows, context) {
 }
 
 export class ChatRepository {
-    constructor(getContext, { fetcher = globalThis.fetch.bind(globalThis), timeoutMs = 180000, initialMax = 60 } = {}) {
+    constructor(getContext, { fetcher, tauriInvoker, timeoutMs = 180000, initialMax = 60 } = {}) {
         this.getContext = getContext;
-        this.fetcher = fetcher;
+        this.hasCustomFetcher = typeof fetcher === 'function';
+        this.fetcher = this.hasCustomFetcher ? fetcher : (...args) => globalThis.fetch(...args);
+        this.tauriInvoker = tauriInvoker;
         this.timeoutMs = timeoutMs;
         this.initialMax = initialMax;
         this.chats = [];
@@ -106,6 +206,142 @@ export class ChatRepository {
         this.inflightFull = false;
         this.controller = null;
         this.disposed = false;
+    }
+    getTauriSafeInvokeSync() {
+        if (this.tauriInvoker === false || this.tauriInvoker === null) return null;
+        if (typeof this.tauriInvoker === 'function') return this.tauriInvoker;
+        if (this.hasCustomFetcher) return null;
+        const fn = globalThis.__TAURITAVERN__?.invoke?.safeInvoke;
+        return typeof fn === 'function' ? fn : null;
+    }
+    async fetchRecentRowsViaTauri(safeInvoke, ctx, rawPinned, full, signal) {
+        const pinnedChats = normalizePinnedChats(rawPinned);
+        const requestedRecentLimit = full ? Number.MAX_SAFE_INTEGER : Math.max(0, this.initialMax);
+        const responseLimit = Math.min(Number.MAX_SAFE_INTEGER, requestedRecentLimit + pinnedChats.length);
+
+        const remoteGroups = await raceWithAbort(
+            Promise.resolve(safeInvoke('get_all_groups')).catch(() => null),
+            signal,
+        );
+        const groupSources = [
+            ...(Array.isArray(remoteGroups) ? remoteGroups : []),
+            ...(Array.isArray(ctx?.groups) ? ctx.groups : []),
+        ];
+        const groupChatToGroup = new Map();
+        for (const group of groupSources) {
+            const groupId = String(group?.id ?? '').trim();
+            if (!groupId || !Array.isArray(group?.chats)) continue;
+            for (const chatId of group.chats) {
+                const id = normalizeName(chatId);
+                if (id.trim() && !groupChatToGroup.has(id)) groupChatToGroup.set(id, groupId);
+            }
+        }
+
+        const pinnedCharacterRefs = [];
+        const pinnedCharacterRefKeys = new Set();
+        for (const chat of pinnedChats) {
+            if (chat.group) continue;
+            const avatar = String(chat.avatar ?? '');
+            const characterId = avatar.replace(/\.png$/i, '');
+            const fileStem = normalizeName(chat.file_name);
+            if (!characterId || !fileStem.trim()) continue;
+            const key = `${characterId}/${fileStem}`;
+            if (pinnedCharacterRefKeys.has(key)) continue;
+            pinnedCharacterRefKeys.add(key);
+            pinnedCharacterRefs.push({ character_name: characterId, file_name: fileStem });
+        }
+
+        const pinnedGroupRefs = [];
+        const pinnedGroupRefKeys = new Set();
+        for (const chat of pinnedChats) {
+            const groupId = String(chat.group || '').trim();
+            const fileStem = normalizeName(chat.file_name);
+            if (!groupId || !fileStem.trim() || groupChatToGroup.get(fileStem) !== groupId) continue;
+            if (pinnedGroupRefKeys.has(fileStem)) continue;
+            pinnedGroupRefKeys.add(fileStem);
+            pinnedGroupRefs.push({ chat_id: fileStem });
+        }
+
+        const characterQueryLimit = Math.min(Number.MAX_SAFE_INTEGER, requestedRecentLimit + pinnedCharacterRefs.length);
+        const groupChatIds = [...groupChatToGroup.keys()];
+        const groupQueryLimit = Math.min(Number.MAX_SAFE_INTEGER, requestedRecentLimit + pinnedGroupRefs.length);
+
+        const [characterSummaries, groupSummaries] = await raceWithAbort(Promise.all([
+            safeInvoke('list_recent_chat_summaries', {
+                include_metadata: false,
+                max_entries: characterQueryLimit,
+                pinned: pinnedCharacterRefs,
+            }),
+            groupChatIds.length > 0
+                ? safeInvoke('list_recent_group_chat_summaries', {
+                    chat_ids: groupChatIds,
+                    include_metadata: false,
+                    max_entries: groupQueryLimit,
+                    pinned: pinnedGroupRefs,
+                })
+                : Promise.resolve([]),
+        ]), signal);
+
+        const latestCtx = this.getContext();
+        const stemLookup = buildCharacterStemLookup(latestCtx?.characters ?? ctx?.characters);
+
+        const characterEntries = [];
+        if (Array.isArray(characterSummaries)) {
+            for (const chat of characterSummaries) {
+                const characterId = String(chat?.character_name ?? '');
+                const fileStem = normalizeName(chat?.file_name || '');
+                if (!characterId || !fileStem.trim()) continue;
+                characterEntries.push({
+                    file_name: ensureJsonlName(chat.file_name || ''),
+                    file_size: formatTauriFileSize(chat.file_size),
+                    chat_items: Number(chat.message_count || 0),
+                    mes: String(chat.preview || ''),
+                    last_mes: Number(chat.date || 0),
+                    avatar: stemLookup.resolve(characterId),
+                });
+            }
+        }
+
+        const groupEntries = [];
+        if (Array.isArray(groupSummaries)) {
+            for (const chat of groupSummaries) {
+                const fileName = ensureJsonlName(chat?.file_name || '');
+                const fileStem = normalizeName(fileName);
+                const groupId = groupChatToGroup.get(fileStem);
+                if (!groupId || !fileStem.trim()) continue;
+                groupEntries.push({
+                    file_name: fileName,
+                    file_size: formatTauriFileSize(chat.file_size),
+                    chat_items: Number(chat.message_count || 0),
+                    mes: String(chat.preview || ''),
+                    last_mes: Number(chat.date || 0),
+                    group: groupId,
+                });
+            }
+        }
+
+        const allEntries = [...characterEntries, ...groupEntries];
+        allEntries.sort((a, b) => {
+            const aPinned = isPinnedRecentChat(a, pinnedChats);
+            const bPinned = isPinnedRecentChat(b, pinnedChats);
+            if (aPinned !== bPinned) return aPinned ? -1 : 1;
+            return Number(b.last_mes || 0) - Number(a.last_mes || 0);
+        });
+        return allEntries.slice(0, Math.max(0, responseLimit));
+    }
+    async fetchRecentRowsViaHttp(ctx, rawPinned, full, controller) {
+        const body = { pinned: rawPinned };
+        // Omitting max uses the core's full-catalog default; max: 0 returns no rows.
+        if (!full) body.max = this.initialMax;
+        const response = await this.fetcher(RECENT_CHATS_ENDPOINT, {
+            method: 'POST',
+            headers: ctx.getRequestHeaders(),
+            body: JSON.stringify(body),
+            cache: 'no-cache',
+            signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`读取会话目录失败（HTTP ${response.status}）。`);
+        return response.json();
     }
     async load({ full = false } = {}) {
         if (this.disposed) throw new Error('插件已停用。');
@@ -126,18 +362,27 @@ export class ChatRepository {
         const timer = setTimeout(() => controller.abort(), this.timeoutMs);
         try {
             const ctx = this.getContext();
-            const body = { pinned: readPinnedPayload(ctx) };
-            // Omitting max uses the core's full-catalog default; max: 0 returns no rows.
-            if (!full) body.max = this.initialMax;
-            const response = await this.fetcher(RECENT_CHATS_ENDPOINT, {
-                method: 'POST',
-                headers: ctx.getRequestHeaders(),
-                body: JSON.stringify(body),
-                cache: 'no-cache',
-                signal: controller.signal,
-            });
-            if (!response.ok) throw new Error(`读取会话目录失败（HTTP ${response.status}）。`);
-            const data = await response.json();
+            const rawPinned = readPinnedPayload(ctx);
+            const ready = (!this.hasCustomFetcher && this.tauriInvoker === undefined)
+                ? (globalThis.__TAURITAVERN__?.ready ?? globalThis.__TAURITAVERN_MAIN_READY__)
+                : null;
+            if (ready && typeof ready.then === 'function') {
+                await raceWithAbort(ready, controller.signal);
+            }
+            const safeInvoke = this.getTauriSafeInvokeSync();
+            let data;
+            if (safeInvoke) {
+                try {
+                    data = await this.fetchRecentRowsViaTauri(safeInvoke, ctx, rawPinned, full, controller.signal);
+                } catch (error) {
+                    if (controller.signal.aborted || this.disposed || !isUnsupportedTauriCommandError(error)) {
+                        throw error;
+                    }
+                    data = await this.fetchRecentRowsViaHttp(ctx, rawPinned, full, controller);
+                }
+            } else {
+                data = await this.fetchRecentRowsViaHttp(ctx, rawPinned, full, controller);
+            }
             if (controller.signal.aborted || this.disposed) throw new Error('目录读取已取消。');
             const catalog = normalizeCatalog(data, this.getContext());
             this.chats = catalog.chats;

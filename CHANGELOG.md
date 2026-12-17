@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.3.1 · 2026-12-18
+
+### 缺陷修复与宿主兼容
+
+- **修复 TauriTavern 同名多角色卡导致无后缀角色卡会话误归属（HTTP 500 Not found）的问题**：在 TauriTavern 环境下优先通过官方平台 `window.__TAURITAVERN__.invoke.safeInvoke` 直接读取 `list_recent_chat_summaries` 与 `list_recent_group_chat_summaries`，并严格按精确头像文件名（`<stem>.png`）优先解析角色 `avatar`，避免被TauriTavern宿主 `/api/chats/recent` 路由中前置的 `displayName` 查表覆盖到同名编号卡（如 `<角色名>9.png`）。在原版 Web / Node SillyTavern 环境中保持原有 `api/chats/recent` 逻辑完全不变。
+
 ## v0.3.0 · 2026-11-13
 
 ### 核心新功能与交互升级

@@ -239,11 +239,11 @@ function setupMountedApp() {
     return { dom, app, context, accountStorage, chats };
 }
 
-test('manifest.json declares activate, enable, disable, delete, and clean lifecycle hooks at version 0.3.0', async () => {
+test('manifest.json declares activate, enable, disable, delete, and clean lifecycle hooks at version 0.3.1', async () => {
     const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'));
     const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(manifest.version, '0.3.0');
-    assert.equal(pkg.version, '0.3.0');
+    assert.equal(manifest.version, '0.3.1');
+    assert.equal(pkg.version, '0.3.1');
     assert.equal(manifest.hooks.activate, 'onActivate');
     assert.equal(manifest.hooks.enable, 'onActivate');
     assert.equal(manifest.hooks.disable, 'onDisable');
